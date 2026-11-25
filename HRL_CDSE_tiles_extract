@@ -1,0 +1,144 @@
+# A script to download HRL CROP TYPE (CTY) tiles around points specified in a csv.
+
+# 0. Import necessary packages
+import math
+import os
+import pandas as pd
+import requests
+
+# 1. Authenticate with CDSE Identity Provider
+AUTH_URL = (
+    "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
+)
+
+
+def get_access_token(username, password):
+  payload = {
+      "client_id": "cdse-public",
+      "username": username,
+      "password": password,
+      "grant_type": "password",
+  }
+  response = requests.post(AUTH_URL, data=payload)
+  response.raise_for_status()
+  return response.json().get("access_token")
+
+
+# Your CDSE Credentials
+USERNAME = os.environ.get("CDSE_USERNAME", "your-cdse-username")
+PASSWORD = os.environ.get("CDSE_PASSWORD", "your-cdse-password")
+
+print("Initial authentication with CDSE...")
+access_token = get_access_token(USERNAME, PASSWORD)
+headers = {"Authorization": f"Bearer {access_token}"}
+print("Authentication successful!")
+
+# 2. Load your CSV file from the specified path
+csv_file = "your-point-csv"
+df = pd.read_csv(csv_file)
+
+# Define root base directory on your Desktop
+base_download_dir = "path-to-download-folder"
+os.makedirs(base_download_dir, exist_ok=True)
+
+
+# Helper function to compute a 5x5 km bounding box (±2.5 km offset) around center lat/lon
+def get_5km_bbox(lat, lon):
+  d_lat = 2.5 / 111.0
+  d_lon = 2.5 / (111.0 * math.cos(math.radians(lat)))
+  return lon - d_lon, lat - d_lat, lon + d_lon, lat + d_lat
+
+
+# Years requested: 2018
+years = [2018]# can also add: [2019, 2020, 2021, 2022, 2023]
+
+# 3. Iterate through each row in the CSV
+for index, row in df.iterrows():
+  sample_id = row["sample"]
+  lat = row["TH_LAT"]
+  lon = row["TH_LONG"]
+
+  if pd.isna(sample_id):
+    sample_id = f"row_{index}"
+
+  print(f"\n==========================================")
+  print(f"Processing Sample: {sample_id} (Lat: {lat:.5f}, Lon: {lon:.5f})")
+  print(f"==========================================")
+
+  # Generate 5x5 km spatial filter window polygon
+  min_lon, min_lat, max_lon, max_lat = get_5km_bbox(lat, lon)
+  polygon_wkt = (
+      f"SRID=4326;POLYGON(({min_lon} {min_lat}, {max_lon} {min_lat},"
+      f" {max_lon} {max_lat}, {min_lon} {max_lat}, {min_lon} {min_lat}))"
+  )
+
+  # Create a unique folder for this sample number inside your Desktop directory
+  sample_dir = os.path.join(base_download_dir, f"downloads_sample_{sample_id}")
+  os.makedirs(sample_dir, exist_ok=True)
+
+  for year in years:
+    odata_url = (
+        "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?"
+        "$filter=Collection/Name eq 'CLMS' and "
+        f"OData.CSC.Intersects(area=geography'{polygon_wkt}') and "
+        f"(ContentDate/Start ge {year}-01-01T00:00:00.000Z and"
+        f" ContentDate/Start le {year}-12-31T23:59:59.999Z) and "
+        "contains(Name, 'CTY')"
+        "&$top=20"
+    )
+
+    try:
+      cat_response = requests.get(odata_url, headers=headers)
+
+      # Automatically refresh token if it expired (401 Unauthorized)
+      if cat_response.status_code == 401:
+        print("  -> Token expired, refreshing...")
+        access_token = get_access_token(USERNAME, PASSWORD)
+        headers = {"Authorization": f"Bearer {access_token}"}
+        cat_response = requests.get(odata_url, headers=headers)
+
+      cat_response.raise_for_status()
+      all_products = cat_response.json().get("value", [])
+
+      # Filter strictly for pure CTY (excluding CTYCL)
+      products = [
+          p
+          for p in all_products
+          if "CTY" in p["Name"] and "CTYCL" not in p["Name"]
+      ]
+
+      print(f"  -> Year {year}: Found {len(products)} matching CTY product(s)")
+
+      for product in products:
+        product_id = product["Id"]
+        product_name = product["Name"]
+        download_url = f"https://download.dataspace.copernicus.eu/odata/v1/Products({product_id})/$value"
+
+        file_path = os.path.join(sample_dir, f"{product_name}.zip")
+
+        # Skip if already downloaded
+        if os.path.exists(file_path):
+          print(f"     [Skip] Already exists: {product_name}.zip")
+          continue
+
+        print(f"     Downloading: {product_name}.zip ...")
+        file_response = requests.get(download_url, headers=headers, stream=True)
+
+        if file_response.status_code == 200:
+          with open(file_path, "wb") as f:
+            for chunk in file_response.iter_content(chunk_size=8192):
+              f.write(chunk)
+          print(f"     Successfully saved.")
+        else:
+          print(
+              f"     Failed to download. Status code:"
+              f" {file_response.status_code}"
+          )
+
+    except Exception as e:
+      print(f"  -> Error for sample {sample_id} in {year}: {e}")
+
+print(
+    "\nAll batch downloads complete! Saved to your Desktop under"
+    " CDSE_DOWNLOAD."
+)
