@@ -1,0 +1,721 @@
+# Script to extract HRL information at selected points with crop types 2022-2024
+# To be run on WEKEO platform: https://wekeo.copernicus.eu 
+
+# ==============================================================
+# 0. Import necessary packages
+# =============================================================
+
+import os
+import glob
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import rasterio
+from shapely.geometry import Point
+
+# ==============================================================
+# 1. SETTINGS
+# ==============================================================
+
+input_csv = "your_input_csv_file"
+# must contain "latitude" and "longitude" columns
+
+base_dir = "eodata/CLMS/landcover_landuse"
+
+years_to_process = ["2022", "2023", "2024"]
+
+# Load point data
+barepoints = pd.read_csv(input_csv)
+
+barepoints = barepoints.rename(
+    columns={
+        "latitude": "gps_lat",
+        "longitude": "gps_long"
+    }
+)
+
+# Create point geometries
+geometry = [
+    Point(xy)
+    for xy in zip(
+        barepoints["gps_long"],
+        barepoints["gps_lat"]
+    )
+]
+
+gdf = gpd.GeoDataFrame(
+    barepoints,
+    geometry=geometry,
+    crs="EPSG:4326"
+)
+
+# Reproject to EPSG:3035
+gdf30352 = gdf.to_crs("EPSG:3035").copy()
+
+# Add a unique point identifier
+gdf30352 = gdf30352.reset_index(drop=True)
+
+gdf30352.insert(
+    0,
+    "point_id",
+    range(len(gdf30352))
+)
+
+print("Number of points:", len(gdf30352))
+
+
+# ==============================================================
+# 2. CLMS LAYERS
+# ==============================================================
+
+layers = {
+
+    # ----------------------------------------------------------
+    # MAIN CROP
+    # ----------------------------------------------------------
+
+    "main_crop_emergence_doy":
+        "clms_vlcc_main-crop-emergence_europe_10m_yearly_v1",
+
+    "main_crop_harvest_doy":
+        "clms_vlcc_main-crop-harvest_europe_10m_yearly_v1",
+
+    "main_crop_duration_days":
+        "clms_vlcc_main-crop-duration_europe_10m_yearly_v1",
+
+    # ----------------------------------------------------------
+    # CROP TYPES
+    # ----------------------------------------------------------
+
+    "crop_types":
+        "clms_vlcc_crop-types_europe_10m_yearly_v1",
+
+
+    # ----------------------------------------------------------
+    # BARE SOIL
+    # ----------------------------------------------------------
+
+    "bare_soil_before":
+        "clms_vlcc_bare-soil-before_europe_10m_yearly_v1",
+
+    "bare_soil_after":
+        "clms_vlcc_bare-soil-after_europe_10m_yearly_v1",
+
+    # ----------------------------------------------------------
+    # SECONDARY CROP
+    # ----------------------------------------------------------
+
+    "secondary_crop_types":
+        "clms_vlcc_secondary-crop-types_europe_10m_yearly_v1",
+
+    "secondary_crop_emergence_doy":
+        "clms_vlcc_secondary-crop-emergence_europe_10m_yearly_v1",
+
+    "secondary_crop_duration_days":
+        "clms_vlcc_secondary-crop-duration_europe_10m_yearly_v1",
+
+    # ----------------------------------------------------------
+    # FALLOW LAND
+    # ----------------------------------------------------------
+
+    "fallow_land_presence":
+        "clms_vlcc_fallow-land-presence_europe_10m_yearly_v1",
+
+    "fallow_land_duration":
+        "clms_vlcc_fallow-land-duration_europe_10m_yearly_v1",
+
+}
+
+
+# ==============================================================
+# 3. SET DIFFERENT PARENT DIRECTORIES
+# ==============================================================
+
+# Most layers are stored in cropping_patterns.
+# Crop Types and its confidence layer are stored in crop_types.
+
+layer_parent_dirs = {
+
+    metric: os.path.join(
+        base_dir,
+        "crop_types"
+        if metric in [
+            "crop_types",
+            "crop_types_confidence"
+        ]
+        else "cropping_patterns"
+    )
+
+    for metric in layers
+
+}
+
+
+# ==============================================================
+# 4. CHECK AVAILABLE LAYERS
+# ==============================================================
+
+print("\n========== CHECKING CLMS LAYERS ==========\n")
+
+for metric, folder_name in layers.items():
+
+    parent_dir = layer_parent_dirs[metric]
+
+    layer_path = os.path.join(
+        parent_dir,
+        folder_name
+    )
+
+    if os.path.isdir(layer_path):
+
+        print(f"FOUND:   {metric}")
+
+    else:
+
+        print(
+            f"MISSING: {metric} "
+            f"({layer_path})"
+        )
+
+
+# ==============================================================
+# 5. FIND AN EXAMPLE RASTER AND CHECK CRS
+# ==============================================================
+
+example_raster = None
+
+for metric_name, folder_name in layers.items():
+
+    for year in years_to_process:
+
+        example_folder = os.path.join(
+            layer_parent_dirs[metric_name],
+            folder_name,
+            year
+        )
+
+        if not os.path.isdir(example_folder):
+            continue
+
+        files = glob.glob(
+            os.path.join(
+                example_folder,
+                "**",
+                "*.tif"
+            ),
+            recursive=True
+        )
+
+        for path in files:
+
+            if os.path.isfile(path):
+
+                example_raster = path
+                break
+
+        if example_raster:
+            break
+
+    if example_raster:
+        break
+
+
+if example_raster is None:
+
+    raise FileNotFoundError(
+        "No accessible CLMS GeoTIFF files found. "
+        "Check your folder structure and WEkEO data mount."
+    )
+
+
+with rasterio.open(example_raster) as src:
+
+    raster_crs = src.crs
+
+print("\nRaster CRS:", raster_crs)
+
+print("Example raster:", example_raster)
+
+if raster_crs is None:
+
+    raise ValueError(
+        "The example raster has no CRS."
+    )
+
+
+if gdf30352.crs != raster_crs:
+
+    print(
+        f"Reprojecting points from "
+        f"{gdf30352.crs} to {raster_crs}"
+    )
+
+    gdf30352 = gdf30352.to_crs(raster_crs)
+
+
+# ==============================================================
+# 6. INITIALISE OUTPUT COLUMNS
+# ==============================================================
+
+# One value column per layer and year.
+# No TRUE/FALSE NoData columns are created.
+
+for year in years_to_process:
+
+    for metric_name in layers:
+
+        col_name = f"{metric_name}_{year}"
+
+        gdf30352[col_name] = np.nan
+
+
+# Keep a record of files that could not be opened.
+
+failed_files = []
+
+
+# ==============================================================
+# 7. EXTRACT ALL RASTER LAYERS
+# ==============================================================
+
+for year in years_to_process:
+
+    print("\n" + "=" * 65)
+
+    print(f"PROCESSING YEAR: {year}")
+
+    print("=" * 65)
+
+    for metric_name, folder_name in layers.items():
+
+        col_name = f"{metric_name}_{year}"
+
+        # IMPORTANT:
+        # Use the correct parent directory for each layer.
+
+        folder = os.path.join(
+            layer_parent_dirs[metric_name],
+            folder_name,
+            year
+        )
+
+        print(f"\nProcessing: {metric_name}")
+
+        if not os.path.isdir(folder):
+
+            print(
+                f"WARNING: Folder not found: {folder}"
+            )
+
+            continue
+
+
+        raster_files = sorted(
+            glob.glob(
+                os.path.join(
+                    folder,
+                    "**",
+                    "*.tif"
+                ),
+                recursive=True
+            )
+        )
+
+
+        # Only keep files that exist
+
+        raster_files = [
+            path for path in raster_files
+            if os.path.isfile(path)
+        ]
+
+
+        print(
+            "Raster tiles found:",
+            len(raster_files)
+        )
+
+
+        if not raster_files:
+
+            print(
+                "WARNING: No raster files found."
+            )
+
+            continue
+
+
+        total_points = 0
+
+
+        for raster_path in raster_files:
+
+            try:
+
+                with rasterio.open(raster_path) as src:
+
+                    xmin, ymin, xmax, ymax = src.bounds
+
+                    # Reproject points if this tile
+                    # has a different CRS
+
+                    if (
+                        src.crs is not None
+                        and gdf30352.crs != src.crs
+                    ):
+
+                        points_for_tile = (
+                            gdf30352.to_crs(src.crs)
+                        )
+
+                    else:
+
+                        points_for_tile = gdf30352
+
+
+                    # Find points inside the raster tile
+
+                    inside = (
+
+                        (points_for_tile.geometry.x >= xmin) &
+
+                        (points_for_tile.geometry.x <= xmax) &
+
+                        (points_for_tile.geometry.y >= ymin) &
+
+                        (points_for_tile.geometry.y <= ymax)
+
+                    )
+
+
+                    idx = gdf30352.index[inside]
+
+
+                    if len(idx) == 0:
+
+                        continue
+
+
+                    coords = [
+
+                        (
+                            geom.x,
+                            geom.y
+                        )
+
+                        for geom in (
+                            points_for_tile.loc[idx].geometry
+                        )
+
+                    ]
+
+
+                    # Extract raw values without applying a mask
+
+                    samples = list(
+                        src.sample(
+                            coords,
+                            masked=False
+                        )
+                    )
+
+
+                    values = []
+
+                    for sample in samples:
+
+                        value = sample[0]
+
+                        if hasattr(value, "item"):
+
+                            value = value.item()
+
+                        values.append(value)
+
+
+                    # Store values in the combined GeoDataFrame
+
+                    gdf30352.loc[
+                        idx,
+                        col_name
+                    ] = values
+
+
+                    total_points += len(idx)
+
+
+                    print(
+                        f"{os.path.basename(raster_path)}: "
+                        f"{len(idx)} points extracted"
+                    )
+
+
+            except Exception as e:
+
+                print(
+                    f"ERROR opening or sampling raster:\n"
+                    f"{raster_path}"
+                )
+
+                print("Reason:", e)
+
+
+                failed_files.append({
+
+                    "year": year,
+
+                    "layer": metric_name,
+
+                    "file": raster_path,
+
+                    "error": str(e)
+
+                })
+
+                continue
+
+
+        print(
+            f"Total points sampled for {metric_name}: "
+            f"{total_points}"
+        )
+
+
+# ==============================================================
+# 8. CALCULATE SECONDARY CROP HARVEST DOY
+# ==============================================================
+
+for year in years_to_process:
+
+    em_col = (
+        f"secondary_crop_emergence_doy_{year}"
+    )
+
+    dur_col = (
+        f"secondary_crop_duration_days_{year}"
+    )
+
+    harv_col = (
+        f"secondary_crop_harvest_doy_{year}"
+    )
+
+
+    if (
+        em_col in gdf30352.columns
+        and dur_col in gdf30352.columns
+    ):
+
+        emergence = pd.to_numeric(
+            gdf30352[em_col],
+            errors="coerce"
+        )
+
+        duration = pd.to_numeric(
+            gdf30352[dur_col],
+            errors="coerce"
+        )
+
+
+        valid = (
+
+            emergence.between(1, 365) &
+
+            duration.between(1, 365)
+
+        )
+
+
+        gdf30352[harv_col] = np.where(
+
+            valid,
+
+            (emergence + duration - 1) % 365 + 1,
+
+            np.nan
+
+        )
+
+
+# ==============================================================
+# 9. ADD EPSG:3035 COORDINATES
+# ==============================================================
+
+gdf30352["x_3035"] = (
+    gdf30352.geometry.x
+)
+
+gdf30352["y_3035"] = (
+    gdf30352.geometry.y
+)
+
+
+# ==============================================================
+# 10. EXPORT ONE COMBINED CSV
+# ==============================================================
+
+output_df = pd.DataFrame(
+    gdf30352.drop(
+        columns="geometry"
+    )
+)
+
+
+output_csv = (
+
+    "2CLMS_cropping_patterns_crop_types_all_layers_"
+
+    + "_".join(years_to_process)
+
+    + ".csv"
+
+)
+
+
+output_df.to_csv(
+
+    output_csv,
+
+    index=False
+
+)
+
+
+print("\n" + "=" * 65)
+
+print("MAIN DATASET EXPORTED")
+
+print("=" * 65)
+
+print(output_csv)
+
+
+# ==============================================================
+# 11. EXTRACTION SUMMARY
+# ==============================================================
+
+print("\n" + "=" * 65)
+
+print("EXTRACTION FINISHED")
+
+print("=" * 65)
+
+
+print(
+    "Number of points:",
+    len(gdf30352)
+)
+
+
+print(
+    "Number of layers:",
+    len(layers)
+)
+
+
+print(
+    "Years processed:",
+    years_to_process
+)
+
+
+print(
+    "Total raster value columns:",
+    len(layers) * len(years_to_process)
+)
+
+
+print(
+    "Number of raster files that failed:",
+    len(failed_files)
+)
+
+
+# ==============================================================
+# 12. SHOW FAILED FILES
+# ==============================================================
+
+if failed_files:
+
+    print("\nFILES THAT COULD NOT BE PROCESSED:")
+
+    for item in failed_files:
+
+        print("\nYear:", item["year"])
+
+        print("Layer:", item["layer"])
+
+        print("File:", item["file"])
+
+        print("Error:", item["error"])
+
+
+else:
+
+    print(
+        "\nAll raster files were processed successfully."
+    )
+
+
+# ==============================================================
+# 13. PREVIEW EXTRACTED DATA
+# ==============================================================
+
+preview_cols = [
+
+    "point_id",
+
+    "gps_lat",
+
+    "gps_long",
+
+    "x_3035",
+
+    "y_3035"
+
+]
+
+
+for year in years_to_process:
+
+    preview_cols.extend([
+
+        f"main_crop_emergence_doy_{year}",
+
+        f"main_crop_harvest_doy_{year}",
+
+        f"main_crop_duration_days_{year}",
+
+        f"crop_types_{year}",
+
+        f"secondary_crop_types_{year}",
+
+    ])
+
+
+preview_cols = [
+
+    col for col in preview_cols
+
+    if col in output_df.columns
+
+]
+
+
+print("\nEXTRACTED DATA PREVIEW:")
+
+print(
+    output_df[preview_cols].head()
+)
+
+
+print("\nFinal CSV:", output_csv)
+
+print(
+    "Total rows:",
+    len(output_df)
+)
+
+print(
+    "Total columns:",
+    len(output_df.columns)
+)
